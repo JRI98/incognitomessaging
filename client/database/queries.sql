@@ -1,16 +1,23 @@
 -- name: CreatePassword :exec
 INSERT INTO password (
-  id, salt
-) VALUES (0, ?);
+  id, salt, encrypted_check
+) VALUES (0, ?, ?);
 
--- name: GetPassword :one
+-- name: GetPasswordSalt :one
 SELECT salt FROM password;
 
--- name: CreateChat :one
+-- name: GetPasswordCheck :one
+SELECT encrypted_check FROM password;
+
+-- name: GetNextChatID :one
+SELECT chat_id FROM chats
+ORDER BY chat_id DESC
+LIMIT 1;
+
+-- name: CreateChat :exec
 INSERT INTO chats (
-  encrypted_private_identity_key, encrypted_title, encrypted_description
-) VALUES (?, ?, ?)
-RETURNING chat_id;
+  chat_id, encrypted_private_identity_key, encrypted_title, encrypted_description
+) VALUES (?, ?, ?, ?);
 
 -- name: GetChats :many
 SELECT chat_id, encrypted_title, encrypted_description FROM chats

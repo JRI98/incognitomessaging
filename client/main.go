@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -22,12 +24,26 @@ import (
 	"github.com/JRI98/incognitomessaging/internal/argon2id"
 	"github.com/JRI98/incognitomessaging/internal/cryptorandom"
 	"github.com/JRI98/incognitomessaging/internal/ed25519"
+	"github.com/JRI98/incognitomessaging/internal/hkdfsha256"
 	"github.com/JRI98/incognitomessaging/internal/x25519"
 	"github.com/JRI98/incognitomessaging/internal/xchacha20poly1305"
 	"golang.org/x/term"
 )
 
-const serverURL = "http://localhost:3000"
+var (
+	serverURL = sync.OnceValue(func() string {
+		if u := os.Getenv("SERVER_URL"); u != "" {
+			return u
+		}
+		return "http://localhost:3000"
+	})
+	httpClient = &http.Client{Timeout: 15 * time.Second}
+)
+
+const (
+	authTimestampSize = 8
+	msgKDFInfo        = "incognitomessaging-msg-v1"
+)
 
 func readPassword() ([]byte, error) {
 	fmt.Print("Password: ")
@@ -56,15 +72,43 @@ func getArgs() Args {
 	}
 }
 
-func setHeaders(req *http.Request, privateIdentityKey ed25519.PrivateKey, body []byte) {
+func setHeaders(req *http.Request, privateIdentityKey ed25519.PrivateKey, body []byte) error {
 	publicIdentityKey := privateIdentityKey.Public().(ed25519.PublicKey)
-	bodySignature := ed25519.Sign(privateIdentityKey, body)
 
-	payload := make([]byte, 0, len(publicIdentityKey)+len(bodySignature))
+	timestampBytes := make([]byte, authTimestampSize)
+	binary.BigEndian.PutUint64(timestampBytes, uint64(time.Now().Unix()))
+
+	signedPayload := make([]byte, 0, len(req.Method)+1+len(req.URL.RequestURI())+1+len(timestampBytes)+len(body))
+	signedPayload = append(signedPayload, req.Method...)
+	signedPayload = append(signedPayload, '\n')
+	signedPayload = append(signedPayload, req.URL.RequestURI()...)
+	signedPayload = append(signedPayload, '\n')
+	signedPayload = append(signedPayload, timestampBytes...)
+	signedPayload = append(signedPayload, body...)
+
+	bodySignature, err := ed25519.Sign(privateIdentityKey, signedPayload)
+	if err != nil {
+		return fmt.Errorf("failed to sign request: %w", err)
+	}
+
+	payload := make([]byte, 0, len(publicIdentityKey)+len(timestampBytes)+len(bodySignature))
 	payload = append(payload, publicIdentityKey...)
+	payload = append(payload, timestampBytes...)
 	payload = append(payload, bodySignature...)
 
 	req.Header.Set("Authorization", base64.StdEncoding.EncodeToString(payload))
+	return nil
+}
+
+func messageAAD(senderPK, recipientPK ed25519.PublicKey) []byte {
+	aad := make([]byte, 0, len(senderPK)+len(recipientPK))
+	aad = append(aad, senderPK...)
+	aad = append(aad, recipientPK...)
+	return aad
+}
+
+func deriveMessageKey(ecdhSecret []byte, senderPK, recipientPK ed25519.PublicKey) ([]byte, error) {
+	return hkdfsha256.DeriveKey(ecdhSecret, messageAAD(senderPK, recipientPK), msgKDFInfo, 32)
 }
 
 type RegisterData struct {
@@ -79,7 +123,7 @@ func register(privateIdentityKey ed25519.PrivateKey, data RegisterData) error {
 
 	bodyReader := bytes.NewReader(dataBytes)
 
-	requestURL := fmt.Sprintf("%s/api/register", serverURL)
+	requestURL := fmt.Sprintf("%s/api/register", serverURL())
 	request, err := http.NewRequest(http.MethodPost, requestURL, bodyReader)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
@@ -87,9 +131,11 @@ func register(privateIdentityKey ed25519.PrivateKey, data RegisterData) error {
 
 	request.Header.Set("Content-Type", "application/json")
 
-	setHeaders(request, privateIdentityKey, dataBytes)
+	if err := setHeaders(request, privateIdentityKey, dataBytes); err != nil {
+		return err
+	}
 
-	response, err := http.DefaultClient.Do(request)
+	response, err := httpClient.Do(request)
 	if err != nil {
 		return fmt.Errorf("failed to send request: %w", err)
 	}
@@ -108,16 +154,18 @@ type ReceiveMessage struct {
 	CreatedAt             int64  `json:"created_at"`
 }
 
-func receiveMessages(privateIdentityKey ed25519.PrivateKey) ([]ReceiveMessage, error) {
-	requestURL := fmt.Sprintf("%s/api/messages", serverURL)
+func receiveMessages(privateIdentityKey ed25519.PrivateKey, startSequenceNumber uint64) ([]ReceiveMessage, error) {
+	requestURL := fmt.Sprintf("%s/api/messages?sequence_number=%d", serverURL(), startSequenceNumber)
 	request, err := http.NewRequest(http.MethodGet, requestURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
-	setHeaders(request, privateIdentityKey, nil)
+	if err := setHeaders(request, privateIdentityKey, nil); err != nil {
+		return nil, err
+	}
 
-	response, err := http.DefaultClient.Do(request)
+	response, err := httpClient.Do(request)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
@@ -159,7 +207,7 @@ func sendMessages(privateIdentityKey ed25519.PrivateKey, data SendMessagesData) 
 
 	bodyReader := bytes.NewReader(dataBytes)
 
-	requestURL := fmt.Sprintf("%s/api/messages", serverURL)
+	requestURL := fmt.Sprintf("%s/api/messages", serverURL())
 	request, err := http.NewRequest(http.MethodPost, requestURL, bodyReader)
 	if err != nil {
 		return false, fmt.Errorf("failed to create request: %w", err)
@@ -167,9 +215,11 @@ func sendMessages(privateIdentityKey ed25519.PrivateKey, data SendMessagesData) 
 
 	request.Header.Set("Content-Type", "application/json")
 
-	setHeaders(request, privateIdentityKey, dataBytes)
+	if err := setHeaders(request, privateIdentityKey, dataBytes); err != nil {
+		return false, err
+	}
 
-	response, err := http.DefaultClient.Do(request)
+	response, err := httpClient.Do(request)
 	if err != nil {
 		return false, fmt.Errorf("failed to send request: %w", err)
 	}
@@ -213,31 +263,22 @@ func main() {
 	}
 	defer database.Close()
 
-	passwordSalt, err := database.GetPassword(ctx)
+	passwordSalt, err := database.GetPasswordSalt(ctx)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		panic(fmt.Errorf("failed to get password salt: %w", err))
+	}
 
-	var password []byte
-	if errors.Is(err, sql.ErrNoRows) {
-		password, err = readPassword()
-		if err != nil {
-			panic(fmt.Errorf("failed to read password: %w", err))
-		}
-
+	isNewPassword := errors.Is(err, sql.ErrNoRows)
+	if isNewPassword {
 		passwordSalt, err = cryptorandom.RandomBytes(argon2id.SaltLen)
 		if err != nil {
 			panic(fmt.Errorf("failed to generate salt: %w", err))
 		}
+	}
 
-		err = database.CreatePassword(ctx, passwordSalt)
-		if err != nil {
-			panic(fmt.Errorf("failed to create password: %w", err))
-		}
-
-	} else {
-		password, err = readPassword()
-		if err != nil {
-			panic(fmt.Errorf("failed to read password: %w", err))
-		}
-
+	password, err := readPassword()
+	if err != nil {
+		panic(fmt.Errorf("failed to read password: %w", err))
 	}
 
 	databaseEncryptionKey, err := argon2id.HashKDF32(password, passwordSalt)
@@ -248,6 +289,18 @@ func main() {
 	err = database.SetEncryptionKey(databaseEncryptionKey)
 	if err != nil {
 		panic(fmt.Errorf("failed to set encryption key: %w", err))
+	}
+
+	if isNewPassword {
+		err = database.CreatePassword(ctx, passwordSalt)
+		if err != nil {
+			panic(fmt.Errorf("failed to create password: %w", err))
+		}
+	} else {
+		err = database.VerifyPassword(ctx)
+		if err != nil {
+			panic(err)
+		}
 	}
 
 	stdin := bufio.NewReader(os.Stdin)
@@ -334,6 +387,9 @@ func (program Program) chatsScreen() error {
 
 		if action == uint64(len(chats)+1) {
 			return nil
+		}
+		if action == 0 || action > uint64(len(chats)+1) {
+			return fmt.Errorf("invalid chat number: %d", action)
 		}
 
 		err = program.chatScreen(chats[action-1].ChatID)
@@ -466,6 +522,9 @@ func (program Program) participantsScreen(chat database.GetChatChat) error {
 		if action == uint64(len(participants)+1) {
 			return nil
 		}
+		if action == 0 || action > uint64(len(participants)+1) {
+			return fmt.Errorf("invalid participant number: %d", action)
+		}
 
 		err = program.updateParticipantScreen(chat, participants[orderedParticipants[action-1]])
 		if err != nil {
@@ -502,13 +561,20 @@ func (program Program) updateParticipantScreen(chat database.GetChatChat, partic
 }
 
 func (program Program) fetchLatestMessages(chat database.GetChatChat) error {
-	latestMessages, err := receiveMessages(chat.PrivateIdentityKey)
+	nextSequenceNumber, err := program.database.GetNextSequenceNumber(program.context, chat.ChatID)
+	if err != nil {
+		return fmt.Errorf("failed to get next sequence number: %w", err)
+	}
+
+	latestMessages, err := receiveMessages(chat.PrivateIdentityKey, uint64(nextSequenceNumber)+1)
 	if err != nil {
 		return fmt.Errorf("failed to receive messages: %w", err)
 	}
 
+	myPublicIdentityKey := chat.PrivateIdentityKey.Public().(ed25519.PublicKey)
+
 	for _, message := range latestMessages {
-		if bytes.Equal(message.FromPublicIdentityKey, chat.PrivateIdentityKey.Public().(ed25519.PublicKey)) {
+		if bytes.Equal(message.FromPublicIdentityKey, myPublicIdentityKey) {
 			continue
 		}
 
@@ -517,7 +583,14 @@ func (program Program) fetchLatestMessages(chat database.GetChatChat) error {
 			return fmt.Errorf("failed to get participants: %w", err)
 		}
 
-		participantInfo := participants[string(message.FromPublicIdentityKey)]
+		participantInfo, ok := participants[string(message.FromPublicIdentityKey)]
+		if !ok {
+			return fmt.Errorf("unknown sender public identity key '%s'", hex.EncodeToString(message.FromPublicIdentityKey))
+		}
+
+		if len(message.Data) < ed25519.SignatureSize {
+			return fmt.Errorf("message data too short: %d bytes", len(message.Data))
+		}
 
 		signature := message.Data[:ed25519.SignatureSize]
 		encryptedPayload := message.Data[ed25519.SignatureSize:]
@@ -527,14 +600,23 @@ func (program Program) fetchLatestMessages(chat database.GetChatChat) error {
 			return fmt.Errorf("signature '%s' invalid for public identity key '%s'", hex.EncodeToString(signature), hex.EncodeToString(participantInfo.PublicIdentityKey))
 		}
 
-		secretKey, err := x25519.ECDH(participantInfo.MyEcdhPrivateKey, participantInfo.EcdhPublicKey)
+		ecdhSecret, err := x25519.ECDH(participantInfo.MyEcdhPrivateKey, participantInfo.EcdhPublicKey)
 		if err != nil {
 			return fmt.Errorf("failed to create secret key: %w", err)
 		}
 
-		payload, err := xchacha20poly1305.Decrypt(encryptedPayload, secretKey)
+		secretKey, err := deriveMessageKey(ecdhSecret, participantInfo.PublicIdentityKey, myPublicIdentityKey)
+		if err != nil {
+			return fmt.Errorf("failed to derive message key: %w", err)
+		}
+
+		payload, err := xchacha20poly1305.Decrypt(encryptedPayload, secretKey, messageAAD(participantInfo.PublicIdentityKey, myPublicIdentityKey))
 		if err != nil {
 			return fmt.Errorf("failed to decrypt payload: %w", err)
+		}
+
+		if len(payload) < x25519.PublicKeySize {
+			return fmt.Errorf("decrypted payload too short: %d bytes", len(payload))
 		}
 
 		messageSequenceNumber, err := program.database.GetNextSequenceNumber(program.context, chat.ChatID)
@@ -639,12 +721,18 @@ func (program Program) sendMessageScreen(chat database.GetChatChat) error {
 			return fmt.Errorf("failed to get participants: %w", err)
 		}
 
+		myPublicIdentityKey := chat.PrivateIdentityKey.Public().(ed25519.PublicKey)
 		messagesToSend := make([]SendMessage, 0, len(participants))
 		newMyEcdhPrivateKeys := make(map[string]*x25519.PrivateKey, len(participants))
 		for _, participant := range participants {
-			secretKey, err := x25519.ECDH(participant.MyEcdhPrivateKey, participant.EcdhPublicKey)
+			ecdhSecret, err := x25519.ECDH(participant.MyEcdhPrivateKey, participant.EcdhPublicKey)
 			if err != nil {
 				return fmt.Errorf("failed to create secret key: %w", err)
+			}
+
+			secretKey, err := deriveMessageKey(ecdhSecret, myPublicIdentityKey, participant.PublicIdentityKey)
+			if err != nil {
+				return fmt.Errorf("failed to derive message key: %w", err)
 			}
 
 			newEcdhPublicKey, newEcdhPrivateKey := x25519.Generate()
@@ -655,12 +743,15 @@ func (program Program) sendMessageScreen(chat database.GetChatChat) error {
 			payload.Write(newEcdhPublicKey.Bytes())
 			payload.WriteString(message)
 
-			encryptedPayload, err := xchacha20poly1305.Encrypt(payload.Bytes(), secretKey)
+			encryptedPayload, err := xchacha20poly1305.Encrypt(payload.Bytes(), secretKey, messageAAD(myPublicIdentityKey, participant.PublicIdentityKey))
 			if err != nil {
 				return fmt.Errorf("failed to encrypt payload: %w", err)
 			}
 
-			signature := ed25519.Sign(chat.PrivateIdentityKey, encryptedPayload)
+			signature, err := ed25519.Sign(chat.PrivateIdentityKey, encryptedPayload)
+			if err != nil {
+				return fmt.Errorf("failed to sign payload: %w", err)
+			}
 			encryptedPayload = append(signature, encryptedPayload...)
 
 			messagesToSend = append(messagesToSend, SendMessage{
@@ -747,10 +838,7 @@ func (program Program) createChatScreen() error {
 		return fmt.Errorf("failed to parse number of other participants: %w", err)
 	}
 
-	publicIdentityKey, privateIdentityKey, err := ed25519.Generate()
-	if err != nil {
-		return fmt.Errorf("failed to generate keys: %w", err)
-	}
+	publicIdentityKey, privateIdentityKey := ed25519.Generate()
 
 	type ParticipantInfo struct {
 		SequenceNumber    uint64

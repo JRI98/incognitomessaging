@@ -1,11 +1,18 @@
 package xchacha20poly1305
 
 import (
+	"errors"
+
 	"github.com/JRI98/incognitomessaging/internal/cryptorandom"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-func Encrypt(data []byte, key []byte) ([]byte, error) {
+// Encrypt encrypts data with key and authenticates non-empty additionalData using XChaCha20-Poly1305.
+func Encrypt(data, key, additionalData []byte) ([]byte, error) {
+	if len(additionalData) == 0 {
+		return nil, errors.New("additionalData must not be nil or empty")
+	}
+
 	aead, err := chacha20poly1305.NewX(key)
 	if err != nil {
 		return nil, err
@@ -16,22 +23,24 @@ func Encrypt(data []byte, key []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	encrypted := aead.Seal(nil, nonce, data, nil)
-	encryptedWithNonce := append(nonce, encrypted...)
-
-	return encryptedWithNonce, nil
+	return aead.Seal(nonce, nonce, data, additionalData), nil
 }
 
-func Decrypt(data []byte, key []byte) ([]byte, error) {
+// Decrypt decrypts data encrypted by Encrypt and verifies non-empty additionalData.
+func Decrypt(data, key, additionalData []byte) ([]byte, error) {
+	if len(additionalData) == 0 {
+		return nil, errors.New("additionalData must not be nil or empty")
+	}
+
 	aead, err := chacha20poly1305.NewX(key)
 	if err != nil {
 		return nil, err
 	}
 
-	decrypted, err := aead.Open(nil, data[:aead.NonceSize()], data[aead.NonceSize():], nil)
-	if err != nil {
-		return nil, err
+	nonceSize := aead.NonceSize()
+	if len(data) < nonceSize+aead.Overhead() {
+		return nil, errors.New("ciphertext too short")
 	}
 
-	return decrypted, nil
+	return aead.Open(nil, data[:nonceSize], data[nonceSize:], additionalData)
 }

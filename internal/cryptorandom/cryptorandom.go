@@ -1,13 +1,18 @@
 package cryptorandom
 
-import "crypto/rand"
+import (
+	"crypto/rand"
+	"fmt"
+)
 
+// RandomBytes returns n cryptographically secure random bytes.
 func RandomBytes(n int) ([]byte, error) {
-	data := make([]byte, n)
-	_, err := rand.Read(data)
-	if err != nil {
-		return nil, err
+	if n <= 0 {
+		return nil, fmt.Errorf("invalid random byte length: %d", n)
 	}
+
+	data := make([]byte, n)
+	_, _ = rand.Read(data) // crypto/rand.Read is guaranteed to succeed
 
 	return data, nil
 }

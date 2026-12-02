@@ -72,6 +72,12 @@ func (h *Handler) Register(c echo.Context) error {
 		return fmt.Errorf("could not validate data: %w", err)
 	}
 
+	for _, key := range data.PublicIdentityKeys {
+		if _, err := ed25519.PublicKeyFromBytes(key); err != nil {
+			return newEchoHTTPError(http.StatusBadRequest, "Invalid public identity key", nil)
+		}
+	}
+
 	err = h.NATSService.Register(c.Request().Context(), publicKey, data.PublicIdentityKeys)
 	if err != nil {
 		return newEchoHTTPError(http.StatusInternalServerError, "Could not register", &err)
@@ -80,10 +86,19 @@ func (h *Handler) Register(c echo.Context) error {
 	return c.NoContent(http.StatusOK)
 }
 
+type ReceiveMessagesData struct {
+	SequenceNumber uint64 `query:"sequence_number"`
+}
+
 func (h *Handler) ReceiveMessages(c echo.Context) error {
 	publicKey := getPublicKey(c)
 
-	messages, err := h.NATSService.ReceiveMessages(c.Request().Context(), publicKey)
+	data, err := validateData[ReceiveMessagesData](c)
+	if err != nil {
+		return fmt.Errorf("could not validate data: %w", err)
+	}
+
+	messages, err := h.NATSService.ReceiveMessages(c.Request().Context(), publicKey, data.SequenceNumber)
 	if err != nil {
 		return newEchoHTTPError(http.StatusInternalServerError, "Could not receive messages", &err)
 	}
@@ -107,6 +122,12 @@ func (h *Handler) SendMessages(c echo.Context) error {
 	data, err := validateData[SendMessagesData](c)
 	if err != nil {
 		return fmt.Errorf("could not validate data: %w", err)
+	}
+
+	for _, message := range data.Messages {
+		if _, err := ed25519.PublicKeyFromBytes(message.ToPublicIdentityKey); err != nil {
+			return newEchoHTTPError(http.StatusBadRequest, "Invalid destination public identity key", nil)
+		}
 	}
 
 	data.Messages = append(data.Messages, Message{ToPublicIdentityKey: publicKey, Data: []byte{}})

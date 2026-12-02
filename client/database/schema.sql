@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE TABLE IF NOT EXISTS password (
   id INTEGER NOT NULL CHECK (id = 0),
   salt BLOB NOT NULL,
+  encrypted_check BLOB NOT NULL,
 
   PRIMARY KEY (id)
 );

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"log/slog"
@@ -19,6 +20,22 @@ import (
 	"github.com/labstack/echo/v4/middleware"
 	slogecho "github.com/samber/slog-echo"
 )
+
+const (
+	authTimestampSize = 8
+	authMaxSkew       = 5 * time.Second
+)
+
+func buildSignedAuthPayload(method, path string, timestamp, body []byte) []byte {
+	payload := make([]byte, 0, len(method)+1+len(path)+1+len(timestamp)+len(body))
+	payload = append(payload, method...)
+	payload = append(payload, '\n')
+	payload = append(payload, path...)
+	payload = append(payload, '\n')
+	payload = append(payload, timestamp...)
+	payload = append(payload, body...)
+	return payload
+}
 
 type CustomValidator struct {
 	validator *validator.Validate
@@ -91,8 +108,6 @@ func main() {
 
 	e.Use(middleware.Secure())
 
-	e.Use(middleware.CORS())
-
 	api := e.Group("/api", func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
 			authorizationHeader := c.Request().Header.Get(echo.HeaderAuthorization)
@@ -101,12 +116,21 @@ func main() {
 				return echo.NewHTTPError(http.StatusUnauthorized, http.StatusText(http.StatusUnauthorized))
 			}
 
-			if len(base64Decoded) != ed25519.PublicKeySize+ed25519.SignatureSize {
+			expectedLen := ed25519.PublicKeySize + authTimestampSize + ed25519.SignatureSize
+			if len(base64Decoded) != expectedLen {
 				return echo.NewHTTPError(http.StatusUnauthorized, http.StatusText(http.StatusUnauthorized))
 			}
 
 			publicKeyBytes := base64Decoded[:ed25519.PublicKeySize]
-			bodySignature := base64Decoded[ed25519.PublicKeySize:]
+			timestampBytes := base64Decoded[ed25519.PublicKeySize : ed25519.PublicKeySize+authTimestampSize]
+			bodySignature := base64Decoded[ed25519.PublicKeySize+authTimestampSize:]
+
+			ts := int64(binary.BigEndian.Uint64(timestampBytes))
+			now := time.Now().Unix()
+			skew := int64(authMaxSkew.Seconds())
+			if ts < now-skew || ts > now+skew {
+				return echo.NewHTTPError(http.StatusUnauthorized, http.StatusText(http.StatusUnauthorized))
+			}
 
 			publicKey, err := ed25519.PublicKeyFromBytes(publicKeyBytes)
 			if err != nil {
@@ -121,8 +145,8 @@ func main() {
 
 			c.Request().Body = io.NopCloser(bytes.NewReader(body))
 
-			validSignature := ed25519.Verify(publicKey, body, bodySignature)
-			if !validSignature {
+			signedPayload := buildSignedAuthPayload(c.Request().Method, c.Request().URL.RequestURI(), timestampBytes, body)
+			if !ed25519.Verify(publicKey, signedPayload, bodySignature) {
 				return echo.NewHTTPError(http.StatusUnauthorized, http.StatusText(http.StatusUnauthorized))
 			}
 

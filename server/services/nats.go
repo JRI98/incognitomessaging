@@ -46,22 +46,13 @@ func (s *NATSService) Register(ctx context.Context, publicIdentityKey []byte, id
 		subjects = append(subjects, fmt.Sprintf("MESSAGES.%x.%x", identityKey, publicIdentityKey))
 	}
 
-	stream, err := s.js.CreateStream(ctx, jetstream.StreamConfig{
+	_, err := s.js.CreateStream(ctx, jetstream.StreamConfig{
 		Name:      fmt.Sprintf("MESSAGES_%x", publicIdentityKey),
 		Subjects:  subjects,
-		Retention: jetstream.WorkQueuePolicy,
+		Retention: jetstream.LimitsPolicy,
 	})
 	if err != nil {
 		return fmt.Errorf("could not create stream: %w", err)
-	}
-
-	_, err = stream.CreateConsumer(ctx, jetstream.ConsumerConfig{
-		Name:      fmt.Sprintf("MESSAGES_%x", publicIdentityKey),
-		Durable:   fmt.Sprintf("MESSAGES_%x", publicIdentityKey),
-		AckPolicy: jetstream.AckExplicitPolicy,
-	})
-	if err != nil {
-		return fmt.Errorf("could not create consumer: %w", err)
 	}
 
 	return nil
@@ -73,15 +64,22 @@ type Message struct {
 	CreatedAt             int64  `json:"created_at"`
 }
 
-func (s *NATSService) ReceiveMessages(ctx context.Context, publicIdentityKey []byte) ([]Message, error) {
+func (s *NATSService) ReceiveMessages(ctx context.Context, publicIdentityKey []byte, startSequenceNumber uint64) ([]Message, error) {
 	stream, err := s.js.Stream(ctx, fmt.Sprintf("MESSAGES_%x", publicIdentityKey))
 	if err != nil {
 		return nil, fmt.Errorf("could not get stream: %w", err)
 	}
 
-	consumer, err := stream.Consumer(ctx, fmt.Sprintf("MESSAGES_%x", publicIdentityKey))
+	if startSequenceNumber == 0 {
+		startSequenceNumber = 1
+	}
+
+	consumer, err := stream.OrderedConsumer(ctx, jetstream.OrderedConsumerConfig{
+		DeliverPolicy: jetstream.DeliverByStartSequencePolicy,
+		OptStartSeq:   startSequenceNumber,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("could not get consumer: %w", err)
+		return nil, fmt.Errorf("could not create ordered consumer: %w", err)
 	}
 
 	messages, err := consumer.FetchNoWait(20)
@@ -106,10 +104,6 @@ func (s *NATSService) ReceiveMessages(ctx context.Context, publicIdentityKey []b
 			Data:                  msg.Data(),
 			CreatedAt:             metadata.Timestamp.Unix(),
 		})
-		err = msg.Ack()
-		if err != nil {
-			return nil, fmt.Errorf("could not ack message: %w", err)
-		}
 	}
 
 	return messagesResponse, nil

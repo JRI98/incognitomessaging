@@ -2,7 +2,6 @@ package ed25519
 
 import (
 	"crypto/ed25519"
-	"crypto/rand"
 	"errors"
 	"fmt"
 )
@@ -18,23 +17,32 @@ type (
 	PrivateKey = ed25519.PrivateKey
 )
 
-func Generate() (PublicKey, PrivateKey, error) {
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to generate ed25519 key pair: %w", err)
+// Generate creates a new Ed25519 public and private key pair.
+func Generate() (PublicKey, PrivateKey) {
+	publicKey, privateKey, _ := ed25519.GenerateKey(nil) // nil Reader uses crypto/rand.Reader, which is guaranteed to succeed
+
+	return publicKey, privateKey
+}
+
+// Sign signs message using privateKey and returns the Ed25519 signature.
+func Sign(privateKey PrivateKey, message []byte) ([]byte, error) {
+	if len(privateKey) != PrivateKeySize {
+		return nil, fmt.Errorf("invalid private key size: got %d, want %d", len(privateKey), PrivateKeySize)
 	}
 
-	return publicKey, privateKey, nil
+	return ed25519.Sign(privateKey, message), nil
 }
 
-func Sign(privateKey PrivateKey, message []byte) []byte {
-	return ed25519.Sign(privateKey, message)
-}
-
+// Verify reports whether signature is a valid Ed25519 signature of message by publicKey.
 func Verify(publicKey PublicKey, message []byte, signature []byte) bool {
+	if len(publicKey) != PublicKeySize || len(signature) != SignatureSize {
+		return false
+	}
+
 	return ed25519.Verify(publicKey, message, signature)
 }
 
+// PublicKeyFromBytes parses an Ed25519 public key from its 32-byte encoding.
 func PublicKeyFromBytes(bytes []byte) (PublicKey, error) {
 	if len(bytes) != PublicKeySize {
 		return nil, errors.New("invalid public key size")
@@ -42,6 +50,7 @@ func PublicKeyFromBytes(bytes []byte) (PublicKey, error) {
 	return PublicKey(bytes), nil
 }
 
+// PrivateKeyFromBytes parses an Ed25519 private key from its 64-byte encoding.
 func PrivateKeyFromBytes(bytes []byte) (PrivateKey, error) {
 	if len(bytes) != PrivateKeySize {
 		return nil, errors.New("invalid private key size")
